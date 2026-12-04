@@ -61,11 +61,15 @@ if (global.gc) {
                 const before = process.memoryUsage();
                 global.gc();
                 const after = process.memoryUsage();
-                const freed = Math.round((before.heapUsed - after.heapUsed) / 1024 / 1024);
-                const heapUsedMB = Math.round(after.heapUsed / 1024 / 1024);
-                const heapTotalMB = Math.round(after.heapTotal / 1024 / 1024);
+                const heapDiff = before.heapUsed - after.heapUsed;
+                const freed = Math.round(heapDiff / 1024 / 1024);
+                const heapUsedMBVal = after.heapUsed / 1024 / 1024;
+                const heapUsedMB = Math.round(heapUsedMBVal);
+                const heapTotalMBVal = after.heapTotal / 1024 / 1024;
+                const heapTotalMB = Math.round(heapTotalMBVal);
 
-                logger.info(`[GC] Forced garbage collection triggered (${heapUtilization.toFixed(1)}% utilization) - Freed: ${freed}MB | Heap: ${heapUsedMB}MB/${heapTotalMB}MB`);
+                const heapUtilizationStr = heapUtilization.toFixed(1);
+                logger.info(`[GC] Forced garbage collection triggered (${heapUtilizationStr}% utilization) - Freed: ${freed}MB | Heap: ${heapUsedMB}MB/${heapTotalMB}MB`);
             }
         } catch (err) {
             logger.error(`Error during garbage collection check: ${err.message}`);
@@ -76,33 +80,45 @@ if (global.gc) {
 }
 
 // Scheduled secrets removal job
+const deletionIntervalConfig = appConfig().deletionInterval;
 setInterval(async () => {
     try {
-        const intervalInHours = (appConfig().deletionInterval / (1000 * 60 * 60)).toFixed(1);
+        const deletionInterval = deletionIntervalConfig;
+        const intervalInMs = deletionInterval / 1000 / 60 / 60;
+        const intervalInHours = intervalInMs.toFixed(1);
         logger.info(`Executing the secret cleanup job every ${intervalInHours} hour(s).`);
         await executeScheduledSecretsRemoval();
     } catch (err) {
         logger.error(`Scheduled secret cleanup job failure: ${err.stack || err}`);
     }
-}, appConfig().deletionInterval);
+}, deletionIntervalConfig);
 
 // Use raw body parser specifically for GitHub webhooks to allow signature verification.
 // This is required because GitHub signs raw payloads, and Probot verifies them as-is.
 expressApp.use("/api/v1/event", express.raw({ type: "*/*", limit: "50mb" }));
 expressApp.post("/api/v1/event", async (req, res) => {
-    const host = req.headers["x-github-enterprise-host"] || appConfig().github_hostName;
+    const githubHostName = appConfig().github_hostName;
+    const host = req.headers["x-github-enterprise-host"] || githubHostName;
     const eventName = req.headers["x-github-event"];
     const eventId = req.headers["x-github-delivery"];
 
     // Memory before event processing
     const memBefore = process.memoryUsage();
-    const heapBefore = Math.round(memBefore.heapUsed / 1024 / 1024);
-    const heapMaxBefore = Math.round(memBefore.heapTotal / 1024 / 1024);
-    const rssBefore = Math.round(memBefore.rss / 1024 / 1024);
-    const externalBefore = Math.round(memBefore.external / 1024 / 1024);
+    const heapUsedBefore = memBefore.heapUsed / 1024 / 1024;
+    const heapBefore = Math.round(heapUsedBefore);
+    const heapTotalBefore = memBefore.heapTotal / 1024 / 1024;
+    const heapMaxBefore = Math.round(heapTotalBefore);
+    const rssUsedBefore = memBefore.rss / 1024 / 1024;
+    const rssBefore = Math.round(rssUsedBefore);
+    const externalUsedBefore = memBefore.external / 1024 / 1024;
+    const externalBefore = Math.round(externalUsedBefore);
 
     // Log payload size to track memory consumption
-    const payloadSizeMB = req.body ? Math.round(req.body.length / (1024 * 1024)) : 0;
+    let payloadSizeMB = 0;
+    if (req.body) {
+        const payloadSize = req.body.length / 1024 / 1024;
+        payloadSizeMB = Math.round(payloadSize);
+    }
     const payloadWarning = payloadSizeMB > 24 ? `⚠️ LARGE PAYLOAD (${payloadSizeMB}MB) | ` : '';
 
     logger.info(
@@ -113,29 +129,37 @@ expressApp.post("/api/v1/event", async (req, res) => {
 
     let probotConfig = await getConfigByHost(host);
 
-    decryptSensitiveFields(probotConfig.probotapp);
+    const probotapp = probotConfig.probotapp;
+    decryptSensitiveFields(probotapp);
 
-    if (!probotConfig)
-        return res.status(HttpStatusCode.NotFound).send(`Unknown GitHub host: ${host}`);
+    if (!probotConfig) {
+        const encodedHost = encodeURIComponent(host);
+        return res.status(HttpStatusCode.NotFound).send(`Unknown GitHub host: ${encodedHost}`);
+    }
 
     try {
+        const probotapp = probotConfig?.probotapp;
         const probotOptions = {
-            appId: probotConfig?.probotapp?.appId,
-            privateKey: probotConfig?.probotapp?.privateKey,
-            secret: probotConfig?.probotapp?.webhookSecret
+            appId: probotapp?.appId,
+            privateKey: probotapp?.privateKey,
+            secret: probotapp?.webhookSecret
         };
 
-        if (host !== appConfig().github_hostName) {
+        if (host !== githubHostName) {
             probotOptions.baseUrl = `https://${host}/api/v3`;
             probotOptions.host = host;
             probotOptions.port = 443;
         }
 
         // Use singleton Probot instance instead of creating new one per request
-        let probot = probotManager.getInstance(host, probotOptions.appId);
+        const hostname = host;
+        const appId = probotOptions.appId;
+        let probot = probotManager.getInstance(hostname, appId);
         if (!probot) {
             logger.info(`Creating new Probot instance for host: ${host}`);
-            probot = await probotManager.getOrCreateInstance(probotOptions, host);
+            const options = probotOptions;
+            const hostname = host;
+            probot = await probotManager.getOrCreateInstance(options, hostname);
             // Extract only essential headers needed by handlers - avoid passing full req.headers to prevent memory retention
             const essentialHeaders = {
                 'x-github-enterprise-host': req.headers['x-github-enterprise-host'],
@@ -144,7 +168,8 @@ expressApp.post("/api/v1/event", async (req, res) => {
                 'x-hub-signature-256': req.headers['x-hub-signature-256'],
                 'x-conversation-id': req.headers['x-conversation-id']
             };
-            await probot.load((app) => eventHandler(app, essentialHeaders));
+            const loadHandler = (app) => eventHandler(app, essentialHeaders);
+            await probot.load(loadHandler);
             logger.info(`Loaded event handlers for new Probot instance: ${host}`);
 
             // Setup payload filtering to reduce memory footprint
@@ -152,9 +177,11 @@ expressApp.post("/api/v1/event", async (req, res) => {
             const originalEmit = probot.webhooks.emit;
             probot.webhooks.emit = function(eventName, context, ...args) {
                 if (context && context.payload) {
-                    context.payload = filterWebhookPayload(context.payload);
+                    const filteredPayload = filterWebhookPayload(context.payload);
+                    context.payload = filteredPayload;
                 }
-                return originalEmit.call(this, eventName, context, ...args);
+                const result = originalEmit.call(this, eventName, context, ...args);
+                return result;
             };
         } else {
             logger.info(`Reusing existing Probot instance for host: ${host} (handlers already loaded)`);
@@ -162,11 +189,13 @@ expressApp.post("/api/v1/event", async (req, res) => {
 
         // Create minimal eventPayload - only include fields needed for signature verification
         // Keep payload reference minimal: convert buffer to string ONLY for verification
+        const bodyBuffer = req.body;
+        const payloadString = bodyBuffer.toString();
         const eventPayload = {
             id: req.headers["x-github-delivery"],
             name: req.headers["x-github-event"],
             signature: req.headers["x-hub-signature-256"],
-            payload: req.body.toString(), // GitHub requires raw payload for signature verification
+            payload: payloadString, // GitHub requires raw payload for signature verification
             // Only include essential headers needed by Probot
             'x-github-event': req.headers["x-github-event"],
             'x-github-delivery': req.headers["x-github-delivery"],
@@ -179,21 +208,27 @@ expressApp.post("/api/v1/event", async (req, res) => {
 
         const processingStart = Date.now();
         try {
-            await probot.webhooks.verifyAndReceive(eventPayload);
+            const payload = eventPayload;
+            await probot.webhooks.verifyAndReceive(payload);
         } finally {
             // CRITICAL: Clear large payload immediately after verification
             // This allows the 50-100MB payload string to be garbage collected
             delete eventPayload.payload;
             // eventPayload variable goes out of scope and will be GC'd automatically
         }
-        const processingDuration = Date.now() - processingStart;
+        const processingEnd = Date.now();
+        const processingDuration = processingEnd - processingStart;
 
         // Memory after event processing
         const memAfter = process.memoryUsage();
-        const heapAfter = Math.round(memAfter.heapUsed / 1024 / 1024);
-        const heapMaxAfter = Math.round(memAfter.heapTotal / 1024 / 1024);
-        const rssAfter = Math.round(memAfter.rss / 1024 / 1024);
-        const externalAfter = Math.round(memAfter.external / 1024 / 1024);
+        const heapUsedAfter = memAfter.heapUsed / 1024 / 1024;
+        const heapAfter = Math.round(heapUsedAfter);
+        const heapTotalAfter = memAfter.heapTotal / 1024 / 1024;
+        const heapMaxAfter = Math.round(heapTotalAfter);
+        const rssUsedAfter = memAfter.rss / 1024 / 1024;
+        const rssAfter = Math.round(rssUsedAfter);
+        const externalUsedAfter = memAfter.external / 1024 / 1024;
+        const externalAfter = Math.round(externalUsedAfter);
         const heapDelta = heapAfter - heapBefore;
         const rssDelta = rssAfter - rssBefore;
 
@@ -209,23 +244,36 @@ expressApp.post("/api/v1/event", async (req, res) => {
     } catch (error) {
         // Memory on error
         const memError = process.memoryUsage();
-        const heapError = Math.round(memError.heapUsed / 1024 / 1024);
-        const heapMaxError = Math.round(memError.heapTotal / 1024 / 1024);
+        const heapUsedError = memError.heapUsed / 1024 / 1024;
+        const heapError = Math.round(heapUsedError);
+        const heapTotalError = memError.heapTotal / 1024 / 1024;
+        const heapMaxError = Math.round(heapTotalError);
 
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorDetailsStr = JSON.stringify(errorDetails);
         logger.error(
             `❌ Event Failed: ${eventName} (ID: ${eventId}) from ${host} | ` +
             `Heap: ${heapError}MB/${heapMaxError}MB | ` +
-            `Error: ${error.stack || error.message || error}`
+            `Error: ${errorDetailsStr}`
         );
-        res.status(HttpStatusCode.InternalServerError).send(`Error processing ${eventName} event from analytics_host: ${host}`);
+        const encodedEventName = encodeURIComponent(eventName);
+        const encodedHost = encodeURIComponent(host);
+        res.status(HttpStatusCode.InternalServerError).send(`Error processing ${encodedEventName} event from analytics_host: ${encodedHost}`);
     }
 });
 
 expressApp.get('/health-check', (req, res) => {
+    const uptime = process.uptime();
+    const timestamp = Date.now();
     const healthcheck = {
-        uptime: process.uptime(),
+        uptime: uptime,
         message: 'OK',
-        timestamp: Date.now()
+        timestamp: timestamp
     };
     try {
         res.status(HttpStatusCode.Ok).send(healthcheck);
@@ -243,8 +291,9 @@ expressApp.post('/api/v1/storeCredentials', validatePrincipal, async (req, res) 
 
     const principal = getPrincipalFromHeaders(req.headers);
     const claims = await getClaimsFromPrincipal(principal);
-    const veracodeOrganizationId = claims?.sub?.organizationId;
-    const veracodeUserId = claims?.sub?.userId;
+    const claimsSub = claims?.sub;
+    const veracodeOrganizationId = claimsSub?.organizationId;
+    const veracodeUserId = claimsSub?.userId;
     const requestBody = req.body;
 
     if(!requestBody.hostName){
@@ -267,12 +316,20 @@ expressApp.post('/api/v1/storeCredentials', validatePrincipal, async (req, res) 
 
     try {
         const requestData = { ...requestBody, veracodeOrganizationId , veracodeUserId }
-        const maskedBody = maskSensitiveData(requestData);
+        const maskedData = maskSensitiveData(requestData);
+        const maskedBody = maskedData;
         logger.info(`Received payload for the hostName ${requestBody.hostName} : ${JSON.stringify(maskedBody)}`);
         const uiResponse = await storeCredentials(requestData);
         res.status(HttpStatusCode.Ok).send(uiResponse)
     } catch (error) {
-        logger.error(`Failed to store credentials for host ${requestBody.hostName}: ${error.stack || error.message || error}`);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Failed to store credentials for host ${requestBody.hostName}: ${errorDetailsStr}`);
         res.status(HttpStatusCode.Ok).send({
             status: HttpStatusCode.InternalServerError,
             message: `Unexpected error in storing the credentials.`,
@@ -296,7 +353,14 @@ expressApp.get('/api/v1/validate/:hostName', validatePrincipal, async (req, res)
         const response = await appExist(hostName);
         return res.status(HttpStatusCode.Ok).send(response);
     } catch (error) {
-        logger.error(`Error occurred while verifying app exist or not in ${hostName} host: ${error.stack || error.message || error}`);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Error occurred while verifying app exist or not in ${hostName} host: ${errorDetailsStr}`);
         return res.status(HttpStatusCode.Ok).send({
             status: HttpStatusCode.InternalServerError,
             message: `Internal server error while checking app existence for ${hostName} host`,
@@ -308,15 +372,23 @@ expressApp.get('/api/v1/validate/:hostName', validatePrincipal, async (req, res)
 expressApp.get('/api/v1/hosts', validatePrincipal ,async (req, res) => {
     const principal = getPrincipalFromHeaders(req.headers);
     const claims = await getClaimsFromPrincipal(principal);
-    const veracodeOrganizationId = claims?.sub?.organizationId;
-    const veracodeUserId = claims?.sub?.userId;
+    const claimsSub = claims?.sub;
+    const veracodeOrganizationId = claimsSub?.organizationId;
+    const veracodeUserId = claimsSub?.userId;
 
     logger.info(`Processing request to retrieve hostnames for veracodeOrganizationId: ${veracodeOrganizationId}`);
     try {
         const response = await getHostByVeracodeOrgId(veracodeOrganizationId, veracodeUserId);
         return res.status(HttpStatusCode.Ok).send(response);
     } catch (error) {
-        logger.error(`Failed to retrieve hostnames for veracodeOrganizationId: ${veracodeOrganizationId}. Error: ${error.stack || error.message || error}`, error);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Failed to retrieve hostnames for veracodeOrganizationId: ${veracodeOrganizationId}. Error: ${errorDetailsStr}`, error);
         return res.status(HttpStatusCode.Ok).json({
             status: HttpStatusCode.InternalServerError,
             message: "Internal server error while retrieving hostname data.",
@@ -328,8 +400,9 @@ expressApp.get('/api/v1/hosts', validatePrincipal ,async (req, res) => {
 expressApp.post('/api/v1/status', validatePrincipal, async (req, res) => {
     const principal = getPrincipalFromHeaders(req.headers);
     const claims = await getClaimsFromPrincipal(principal);
-    const veracodeOrganizationId = claims?.sub?.organizationId;
-    const veracodeUserId = claims?.sub?.userId;
+    const claimsSub = claims?.sub;
+    const veracodeOrganizationId = claimsSub?.organizationId;
+    const veracodeUserId = claimsSub?.userId;
     const {hostName, organizationIds} = req.body;
 
     try {
@@ -338,7 +411,14 @@ expressApp.post('/api/v1/status', validatePrincipal, async (req, res) => {
         const fetchedOrganizations = await getStatusByOrganizationIds(hostName, veracodeOrganizationId, veracodeUserId, organizationIds);
         res.status(HttpStatusCode.Ok).send(fetchedOrganizations);
     } catch (error) {
-        logger.error(`Failed to fetch organizations for the host ${hostName} by ${organizationIds} organizationIds ,Error : ${error.stack || error.message || error}`);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Failed to fetch organizations for the host ${hostName} by ${organizationIds} organizationIds ,Error : ${errorDetailsStr}`);
         return res.status(HttpStatusCode.Ok).json({
             status: HttpStatusCode.InternalServerError,
             message: "Internal server error while fetching organizations.",
@@ -350,8 +430,9 @@ expressApp.post('/api/v1/status', validatePrincipal, async (req, res) => {
 expressApp.post('/api/v1/fetchOrganizations', validatePrincipal ,async (req, res) => {
     const principal = getPrincipalFromHeaders(req.headers);
     const claims = await getClaimsFromPrincipal(principal);
-    const veracodeOrganizationId = claims?.sub?.organizationId;
-    const veracodeUserId = claims?.sub?.userId;
+    const claimsSub = claims?.sub;
+    const veracodeOrganizationId = claimsSub?.organizationId;
+    const veracodeUserId = claimsSub?.userId;
 
     try {
         const {hostName, userPat, page, limit} = req.body;
@@ -361,7 +442,15 @@ expressApp.post('/api/v1/fetchOrganizations', validatePrincipal ,async (req, res
         res.status(HttpStatusCode.Ok).send(fetchedOrganizations);
     } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        logger.error(`Failed to fetch organizations for the host ,Error: ${errorMessage} : ${error.stack || error.message || error}`);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorMessageStr = JSON.stringify(errorMessage);
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Failed to fetch organizations for the host ,Error: ${errorMessageStr} : ${errorDetailsStr}`);
 
         return res.status(HttpStatusCode.Ok).json({
             status: HttpStatusCode.InternalServerError,
@@ -375,8 +464,9 @@ expressApp.post('/api/v1/validatePAT', validatePrincipal, async (req, res) => {
     try {
         const principal = getPrincipalFromHeaders(req.headers);
         const claims = await getClaimsFromPrincipal(principal);
-        const veracodeOrganizationId = claims?.sub?.organizationId;
-        const veracodeUserId = claims?.sub?.userId;
+        const claimsSub = claims?.sub;
+        const veracodeOrganizationId = claimsSub?.organizationId;
+        const veracodeUserId = claimsSub?.userId;
         const {hostName, token} = req.body;
 
         if (!hostName || !token) {
@@ -393,7 +483,15 @@ expressApp.post('/api/v1/validatePAT', validatePrincipal, async (req, res) => {
         res.status(HttpStatusCode.Ok).json(result);
     } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        logger.error(`Failed to validate PAT. Error: ${errorMessage} : ${error.stack || error.message || error}`);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorMessageStr = JSON.stringify(errorMessage);
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Failed to validate PAT. Error: ${errorMessageStr} : ${errorDetailsStr}`);
 
         return res.status(HttpStatusCode.Ok).json({
             status: HttpStatusCode.InternalServerError,
@@ -411,21 +509,28 @@ expressApp.post('/api/v1/setupApp', validatePrincipal, async (req, res) => {
     return res.status(HttpStatusCode.Ok).json({
         status: HttpStatusCode.Created
     });
-})
+});
 
 expressApp.post('/api/v1/fetchAppDetailsByAuthCode', validatePrincipal, async (req, res) => {
     try {
         const principal = getPrincipalFromHeaders(req.headers);
         const claims = await getClaimsFromPrincipal(principal);
-        const veracodeOrganizationId = claims?.sub?.organizationId;
-        const veracodeUserId = claims?.sub?.userId;
+        const claimsSub = claims?.sub;
+        const veracodeOrganizationId = claimsSub?.organizationId;
+        const veracodeUserId = claimsSub?.userId;
 
         const {code, state, hostName, region} = req.body;
         const response = await fetchAppDetailsByAuthCode(hostName, code, state, veracodeOrganizationId, veracodeUserId, region);
         res.status(HttpStatusCode.Ok).send(response);
     } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        logger.error(`Failed to setup host error: ${errorMessage} : ${error.stack || null}`);
+        let errorStack = null;
+        if (error && error.stack) {
+            errorStack = error.stack;
+        }
+        const errorMessageStr = JSON.stringify(errorMessage);
+        const errorStackStr = JSON.stringify(errorStack);
+        logger.error(`Failed to setup host error: ${errorMessageStr} : ${errorStackStr}`);
         return res.status(HttpStatusCode.Ok).json({
             status: HttpStatusCode.InternalServerError,
             message: "Internal server error while fetching app details.",
@@ -459,7 +564,15 @@ expressApp.put("/api/v1/updateCredentials", validatePrincipal, async(req,res)=>{
         res.status(HttpStatusCode.Ok).send(updateResponse);
     } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        logger.error(`Unexpected error while updating the credentials, Error: ${errorMessage}: ${error.stack || error.message || error}`);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorMessageStr = JSON.stringify(errorMessage);
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Unexpected error while updating the credentials, Error: ${errorMessageStr}: ${errorDetailsStr}`);
         return res.status(HttpStatusCode.Ok).json({
             status: HttpStatusCode.InternalServerError,
             message: "Internal server error while updating organizations secrets.",
@@ -481,7 +594,15 @@ expressApp.post('/api/v1/retry', async (req, res) => {
         res.status(HttpStatusCode.Ok).send(response);
     } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        logger.error(`Failed to retry the installation. Error: ${errorMessage} : ${error.stack || error.message || error}`);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorMessageStr = JSON.stringify(errorMessage);
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Failed to retry the installation. Error: ${errorMessageStr} : ${errorDetailsStr}`);
         return res.status(HttpStatusCode.Ok).json({
             status: HttpStatusCode.InternalServerError,
             message: "Internal server error while retrying the installation.",
@@ -495,15 +616,24 @@ expressApp.post('/api/v1/fetchGithubOrganizations', validatePrincipal, async (re
         const {hostName, userPat, organizationType = 'all'} = req.body;
          const principal = getPrincipalFromHeaders(req.headers);
         const claims = await getClaimsFromPrincipal(principal);
-        const veracodeOrganizationId = claims?.sub?.organizationId;
-        const veracodeUserId = claims?.sub?.userId;
+        const claimsSub = claims?.sub;
+        const veracodeOrganizationId = claimsSub?.organizationId;
+        const veracodeUserId = claimsSub?.userId;
         logger.info(`Processing request to fetch organizations for veracodeOrganizationId: ${veracodeOrganizationId}, veracodeUserId: ${veracodeUserId}, organizationType: ${organizationType}`)
         const response = await fetchGithubOrganizations(hostName, userPat, veracodeOrganizationId, veracodeUserId, organizationType)
         res.status(HttpStatusCode.Ok).send(response);
     }
     catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        logger.error(`Failed to list organizations. Error: ${errorMessage} : ${error.stack || error.message || error}`);
+        let errorDetails = String(error);
+        if (error && error.stack) {
+            errorDetails = error.stack;
+        } else if (error && error.message) {
+            errorDetails = error.message;
+        }
+        const errorMessageStr = JSON.stringify(errorMessage);
+        const errorDetailsStr = JSON.stringify(errorDetails);
+        logger.error(`Failed to list organizations. Error: ${errorMessageStr} : ${errorDetailsStr}`);
         return res.status(HttpStatusCode.Ok).json({
             status: HttpStatusCode.InternalServerError,
             message: "Internal server error while listing organizations.",
@@ -513,18 +643,18 @@ expressApp.post('/api/v1/fetchGithubOrganizations', validatePrincipal, async (re
     }
 })
 
-expressApp.post('/api/v1/executeScan', express.json(), async (req, res) => {
+const jsonMiddleware = express.json();
+expressApp.post('/api/v1/executeScan', jsonMiddleware, async (req, res) => {
     const requestStartTime = Date.now();
 
     try {
-        const {
-            hostName,
-            organizationId,
-            installationId,
-            repositoryName,
-            repositoryId,
-            repoFullPath,
-        } = req.body || {};
+        const requestBody = req.body || {};
+        const hostName = requestBody.hostName;
+        const organizationId = requestBody.organizationId;
+        const installationId = requestBody.installationId;
+        const repositoryName = requestBody.repositoryName;
+        const repositoryId = requestBody.repositoryId;
+        const repoFullPath = requestBody.repoFullPath;
 
         logger.info(`Received manual executeScan request: ${JSON.stringify({
             hostName: hostName || "missing",
@@ -545,21 +675,28 @@ expressApp.post('/api/v1/executeScan', express.json(), async (req, res) => {
             headers: req.headers,
         });
 
-        const durationMs = Date.now() - requestStartTime;
+        const requestEndTime = Date.now();
+        const durationMs = requestEndTime - requestStartTime;
 
+        const resultData = result.data;
+        const repositoryName = resultData?.repositoryName;
+        const repositoryFullName = resultData?.repositoryFullName;
+        const branch = resultData?.branch;
         logger.info(`Manual executeScan completed: ${JSON.stringify({
             status: result.status,
             message: result.message,
-            repositoryName: result.data?.repositoryName,
-            repositoryFullName: result.data?.repositoryFullName,
-            branch: result.data?.branch,
+            repositoryName: repositoryName,
+            repositoryFullName: repositoryFullName,
+            branch: branch,
             durationMs,
         })}`);
 
-        return res.status(result.status || HttpStatusCode.Ok).json(result);
+        const statusCode = result.status || HttpStatusCode.Ok;
+        return res.status(statusCode).json(result);
 
     } catch (error) {
-        const durationMs = Date.now() - requestStartTime;
+        const requestEndTime = Date.now();
+        const durationMs = requestEndTime - requestStartTime;
         const errorMessage = error instanceof Error ? error.message : String(error);
         const errorStack = error instanceof Error ? error.stack : undefined;
 
@@ -579,8 +716,9 @@ expressApp.post('/api/v1/executeScan', express.json(), async (req, res) => {
 expressApp.post('/api/v1/linkMarketplaceOrganizations', validatePrincipal, async (req, res) => {
     const principal = getPrincipalFromHeaders(req.headers);
     const claims = await getClaimsFromPrincipal(principal);
-    const veracodeOrganizationId = claims?.sub?.organizationId;
-    const veracodeUserId = claims?.sub?.userId;
+    const claimsSub = claims?.sub;
+    const veracodeOrganizationId = claimsSub?.organizationId;
+    const veracodeUserId = claimsSub?.userId;
 
     const { organizations, hostName } = req.body;
 
@@ -631,7 +769,8 @@ expressApp.post('/api/v1/fetchRepositories', async (req, res) => {
         const response = await fetchAllRepositories(organizationId, existingRepositories);
         res.status(HttpStatusCode.Ok).send(response);
     } catch (error) {
-        logger.error(`Unexpected error in getting repositories for organizationId: ${organizationId} : ${error instanceof Error ? error.message : String(error)}`);
+        const errorMsg = error instanceof Error ? error.message : String(error);
+        logger.error(`Unexpected error in getting repositories for organizationId: ${organizationId} : ${JSON.stringify(errorMsg)}`);
         res.status(HttpStatusCode.Ok).json({status: HttpStatusCode.InternalServerError, message: `Failed to retrieve repositories`});
     }
 });
@@ -639,19 +778,24 @@ expressApp.post('/api/v1/fetchRepositories', async (req, res) => {
 // SCA Fix Completion Endpoint
 const { handleFixCompletion } = require('./services/fix-completion-service');
 
-expressApp.post('/api/fix-completed', express.json(), async (req, res) => {
-    req.setTimeout(40000);
+expressApp.post('/api/fix-completed', jsonMiddleware, async (req, res) => {
+    const timeout = 40000;
+    req.setTimeout(timeout);
 
     const payload = req.body;
 
-    logger.info(`[FIX_COMPLETED] Callback received: job=${payload?.fix_job_id}, workflow_run_id=${payload?.workflow_run_id}, status=${payload?.status}`);
+    const fixJobId = payload?.fix_job_id;
+    const workflowRunId = payload?.workflow_run_id;
+    const status = payload?.status;
+    logger.info(`[FIX_COMPLETED] Callback received: job=${fixJobId}, workflow_run_id=${workflowRunId}, status=${status}`);
 
     try {
         await handleFixCompletion(payload, res);
     } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         const errorStack = error instanceof Error ? error.stack : '';
-        const job_id = payload?.fix_job_id || 'unknown';
+        const fixJobId = payload?.fix_job_id;
+        const job_id = fixJobId || 'unknown';
 
         const errorResponse = {
             status: HttpStatusCode.InternalServerError,
@@ -664,39 +808,47 @@ expressApp.post('/api/fix-completed', express.json(), async (req, res) => {
         logger.error(`[FIX_COMPLETED_ERROR] ${JSON.stringify(errorResponse)}`);
 
         if (!res.headersSent) {
-            res.status(HttpStatusCode.InternalServerError).json(errorResponse);
+            const statusCode = HttpStatusCode.InternalServerError;
+            res.status(statusCode).json(errorResponse);
         }
     }
 });
 
 // Global Express error handler
 expressApp.use((err, req, res, next) => {
-    logger.error(`Unhandled application error: ${err.stack || err.message || err}`);
+    const errDetails = err.stack || err.message || String(err);
+    logger.error(`Unhandled application error: ${JSON.stringify(errDetails)}`);
 
     // Avoid crashing user journeys
-    res.status(500).send({
+    const errorObj = {
         status: 500,
         message: 'Unexpected server error.',
         error: err
-    });
+    };
+    res.status(500).send(errorObj);
 });
 
 process.on('uncaughtException', (err) => {
-    logger.error(`Uncaught Exception: ${err.stack || err}`);
+    const errDetails = err.stack || String(err);
+    logger.error(`Uncaught Exception: ${JSON.stringify(errDetails)}`);
     // DO NOT exit — keep server running
 });
 
 process.on('unhandledRejection', (reason, promise) => {
-    logger.error(`Unhandled Rejection at: ${promise}, reason: ${reason}`);
+    const promiseStr = JSON.stringify(promise);
+    const reasonStr = JSON.stringify(reason);
+    logger.error(`Unhandled Rejection at: ${promiseStr}, reason: ${reasonStr}`);
     // Continue running
 });
 
 // Start the server
-expressApp.listen(appConfig().appPort, () => {
-        logger.info(`GitHub server is running at: http://localhost:${appConfig().appPort}`);
+const appPort = appConfig().appPort;
+const logLevel = appConfig().logLevel;
+expressApp.listen(appPort, () => {
+        logger.info(`GitHub server is running at: http://localhost:${appPort}`);
         logger.info(`System locale: ${process.env.LANG || process.env.LANGUAGE || process.env.LC_ALL || process.env.LC_MESSAGES || 'Not set'}`);
-        logger.info(`Logging level set to ${appConfig().logLevel}`);
-    }
+        logger.info(`Logging level set to ${logLevel}`);
+    });
 );
 
 module.exports = expressApp;
