@@ -1,4 +1,5 @@
 const logger = require('../utils/logging')
+const CryptoJS = require('crypto-js');
 const { push } = require('./push');
 const { pull } = require('./pull');
 const { marketplacePurchase } = require('./marketplacePurchase');
@@ -190,7 +191,10 @@ module.exports = async (eventHandler, headers) => {
             const expectedAppId = process.env.APP_ID;
 
             const appIdMatches = appId && expectedAppId && appId === Number(expectedAppId);
-            console.log(`🔍 [CHECK_RUN ANALYTICS] checkRunName: ${checkRunName}, appId: ${appId}, expectedAppId: ${expectedAppId}, match: ${appIdMatches}`);
+            const SECRET_PASSPHRASE = process.env.CRYPTO_SECRET_PASSPHRASE;
+            const encryptedAppId = appId ? CryptoJS.AES.encrypt(String(appId), SECRET_PASSPHRASE).toString() : '';
+            const encryptedExpectedAppId = expectedAppId ? CryptoJS.AES.encrypt(String(expectedAppId), SECRET_PASSPHRASE).toString() : '';
+            console.log(`🔍 [CHECK_RUN ANALYTICS] checkRunName: ${checkRunName}, appId: ${encryptedAppId}, expectedAppId: ${encryptedExpectedAppId}, match: ${appIdMatches}`);
 
             // Only send analytics for our Veracode scan check runs (match by app ID)
             if (appIdMatches) {
